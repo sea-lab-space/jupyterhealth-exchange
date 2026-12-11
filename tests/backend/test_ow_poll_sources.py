@@ -3,7 +3,7 @@
 steps per source and local day and sleep per source and night.
 """
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from io import StringIO
 from unittest.mock import MagicMock, patch
 
@@ -11,7 +11,7 @@ import pytest
 from django.core.cache import cache
 from django.core.management import call_command
 
-from core.management.commands.ow_poll import OW_TYPE_TO_CODE, STEP_COUNT_CODE, TOTAL_SLEEP_TIME_CODE
+from core.management.commands.ow_poll import OW_TYPE_TO_CODE, STEP_COUNT_CODE, TOTAL_SLEEP_TIME_CODE, Command
 from core.models import OW_USER_ID_SYSTEM, DataSource, JheSetting, Observation, ObservationIdentifier, PatientIdentifier
 
 from .utils import add_patient_to_study, create_study
@@ -22,6 +22,8 @@ NOW = datetime.fromisoformat("2026-10-12T12:00:00+00:00")
 WATCH = {"provider": "apple", "source": "Jan’s Apple Watch", "device": "Watch6,17", "device_type": "watch"}
 WATCH_APP = {"provider": "apple", "source": "HRVEmotionPrototype", "device": "Watch6,17", "device_type": "watch"}
 PHONE = {"provider": "apple", "source": "JAN", "device": "iPhone16,2", "device_type": "phone"}
+# A Google Health account connected in the cloud.
+CLOUD = {"provider": "google_health", "source": "Fitbit Charge 6", "device": "Charge 6", "device_type": "band"}
 RELAYED = {"provider": "apple", "source": "Google Health", "device": "iPhone16,2", "device_type": "phone"}
 
 
@@ -36,15 +38,24 @@ def _at(value):
     return datetime.fromisoformat(value)
 
 
+def _answer(body):
+    response = MagicMock(status_code=200)
+    response.json.return_value = body
+    return response
+
+
 class FakeOW:
-    """OW's read API over a list of samples and sleep sessions, windowed the way OW windows them."""
+    """OW's read API over samples, the sync runs that stored them, and sleep sessions."""
 
     def __init__(self):
         self.samples = []
         self.sessions = []
+        self.runs = []
+        self.asked = []
 
     def sample(self, series, timestamp, value, source, zone_offset="-04:00", is_daily_total=None, stored=None):
-        """A sample OW stored at ``stored``, by default just before NOW."""
+        """A sample a sync run of its own stored at ``stored``, by default just before NOW."""
+        stored = stored or NOW - timedelta(minutes=1)
         self.samples.append(
             {
                 "timestamp": timestamp,
@@ -53,9 +64,20 @@ class FakeOW:
                 "value": value,
                 "source": source,
                 "is_daily_total": is_daily_total,
-                "_stored": stored or NOW - timedelta(minutes=1),
             }
         )
+        self.runs.append(
+            {
+                "run_key": f"run-{len(self.runs)}",
+                "scope": "live",
+                "started_at": (stored - timedelta(seconds=1)).isoformat(),
+                "ended_at": stored.isoformat(),
+                "data_types": [
+                    {"data_type": series, "kind": "series", "covered_start": timestamp, "covered_end": timestamp}
+                ],
+            }
+        )
+        return self.runs[-1]
 
     def session(self, start, end, asleep_hours, source, is_nap=False, zone_offset="-04:00"):
         self.sessions.append(
@@ -73,26 +95,63 @@ class FakeOW:
             }
         )
 
+    @staticmethod
+    def _days(samples, first, last):
+        """One total per data source and local day, as OW keeps them: the source's own where it reports one."""
+        held = {}
+        for sample in samples:
+            zone = _at("2000-01-01T00:00:00" + sample["zone_offset"]).tzinfo
+            day = _at(sample["timestamp"]).astimezone(zone).date()
+            if first <= day <= last:
+                held.setdefault((str(sample["source"]), day, zone), []).append(sample)
+        rows = []
+        for (_source, day, zone), day_samples in held.items():
+            own = [sample["value"] for sample in day_samples if sample["is_daily_total"]]
+            rows.append(
+                {
+                    "timestamp": datetime.combine(day, time.min, tzinfo=zone).astimezone(UTC).isoformat(),
+                    "zone_offset": day_samples[0]["zone_offset"],
+                    "type": day_samples[0]["type"],
+                    "value": max(own) if own else sum(sample["value"] for sample in day_samples),
+                    "source": day_samples[0]["source"],
+                    "computed_by": "provider" if own else "open_wearables",
+                }
+            )
+        return rows
+
     def get(self, url, params=None, **kwargs):
+        self.asked.append((url, params))
+        if "/users/" not in url:
+            return _answer(next(run for run in self.runs if url.endswith(f"/sync/history/{run['run_key']}")))
         path = url.split("/users/user-123/", 1)[1]
+        if path == "sync/history":
+            # A span matches strictly inside the range asked for, as OW's does.
+            low, high = (
+                _at(params.get("covered_from", "0001-01-01T00:00:00Z")),
+                _at(params.get("covered_to", "9999-01-01T00:00:00Z")),
+            )
+            runs = [
+                {k: v for k, v in run.items() if k != "data_types"}
+                for run in self.runs
+                if run["scope"] == params["scope"]
+                and _at(run["started_at"]) >= _at(params["since"])
+                and any(_at(t["covered_start"]) < high and _at(t["covered_end"]) > low for t in run["data_types"])
+            ]
+            return _answer(sorted(runs, key=lambda run: run["started_at"], reverse=True)[: params["limit"]])
         if path == "timeseries":
             low, high = _at(params["start_time"]), _at(params["end_time"])
-            stored_after = _at(params["created_after"]) if "created_after" in params else None
-            data = [
-                {k: v for k, v in s.items() if k != "_stored"}
-                for s in self.samples
-                if s["type"] == params["types"]
-                and low <= _at(s["timestamp"]) < high
-                and (stored_after is None or s["_stored"] > stored_after)
-            ]
+            samples = [s for s in self.samples if s["type"] == params["types"]]
+            if params.get("resolution") == "1day":
+                data = self._days(samples, low.date(), high.date())
+            else:
+                # A source's own daily total is a day's value, not a sample.
+                data = [s for s in samples if not s["is_daily_total"] and low <= _at(s["timestamp"]) < high]
         elif path == "events/sleep":
             low, high = _at(params["start_date"]), _at(params["end_date"])
             data = [s for s in self.sessions if _at(s["start_time"]) >= low and _at(s["end_time"]) < high]
         else:
             data = []
-        response = MagicMock(status_code=200)
-        response.json.return_value = {"data": data, "pagination": {"has_more": False}}
-        return response
+        return _answer({"data": data, "pagination": {"has_more": False}})
 
 
 @pytest.fixture
@@ -117,6 +176,15 @@ def _poll(ow, now=NOW):
         patch("core.management.commands.ow_poll.timezone.now", return_value=now),
     ):
         call_command("ow_poll", stdout=StringIO())
+
+
+def _asked_for_samples(ow, series):
+    """The requests made for a series' samples, not for its day rows."""
+    return [
+        params
+        for url, params in ow.asked
+        if url.endswith("/timeseries") and params["types"] == series and "resolution" not in params
+    ]
 
 
 def _readings(code):
@@ -252,29 +320,53 @@ def test_a_days_total_is_updated_as_it_grows(ow):
     assert _readings(STEP_COUNT_CODE).count() == 1
 
 
-def test_a_day_the_fetch_holds_only_part_of_is_not_totalled(ow):
-    """The first poll's window starts 7 days before NOW, on the 5th: earlier days are fetched only in part."""
-    ow.sample("steps", "2026-10-04T20:00:00Z", 100, WATCH)
+def test_days_are_totalled_ninety_days_back(ow):
+    """A day's total is one row in OW, so every poll reads the days of the last 90: NOW is the
+    12th of October, and they start on the 14th of July."""
+    ow.sample("steps", "2026-07-10T20:00:00Z", 100, WATCH)
+    ow.sample("steps", "2026-07-20T20:00:00Z", 100, WATCH)
     ow.sample("steps", "2026-10-05T03:00:00Z", 100, WATCH)  # 23:00 on the 4th, at -04:00
     ow.sample("steps", "2026-10-05T05:00:00Z", 100, WATCH)
 
     _poll(ow)
 
-    assert _totals(STEP_COUNT_CODE) == {("Apple Watch", "2026-10-05"): 100}
+    assert _totals(STEP_COUNT_CODE) == {
+        ("Apple Watch", "2026-07-20"): 100,
+        ("Apple Watch", "2026-10-04"): 100,
+        ("Apple Watch", "2026-10-05"): 100,
+    }
 
 
 def test_a_day_long_past_is_totalled_again_when_its_steps_arrive(ow):
-    """A phone that was offline for weeks delivers a day older than any lookback, which is
-    totalled again from all its samples, those stored before included."""
-    ow.sample("steps", "2026-09-01T14:00:00Z", 1000, PHONE, stored=NOW - timedelta(days=40))
+    """A phone that was offline for weeks delivers a day older than any lookback. The sync run
+    that carried it says where it is, and the day is totalled again, what was stored before included."""
+    ow.sample("steps", "2026-05-01T14:00:00Z", 1000, PHONE, stored=NOW - timedelta(days=160))
     ow.sample("steps", "2026-10-12T10:00:00Z", 100, PHONE)
     _poll(ow)
     assert _totals(STEP_COUNT_CODE) == {("iPhone", "2026-10-12"): 100}
 
-    ow.sample("steps", "2026-09-01T15:00:00Z", 500, PHONE, stored=NOW + timedelta(minutes=30))
+    ow.sample("steps", "2026-05-01T15:00:00Z", 500, PHONE, stored=NOW + timedelta(minutes=30))
     _poll(ow, now=NOW + timedelta(hours=2))
 
-    assert _totals(STEP_COUNT_CODE) == {("iPhone", "2026-10-12"): 100, ("iPhone", "2026-09-01"): 1500}
+    assert _totals(STEP_COUNT_CODE) == {("iPhone", "2026-10-12"): 100, ("iPhone", "2026-05-01"): 1500}
+
+
+# A provider's day values
+
+
+def test_a_value_a_provider_gives_per_day_is_a_reading(ow):
+    """Google Health reports blood oxygen once a day. OW keeps that with its day totals, not among
+    its samples, and its own day rows, the watch's here, are only its samples again."""
+    ow.sample("oxygen_saturation", "2026-10-11T04:00:00Z", 96, CLOUD, is_daily_total=True)
+    ow.sample("oxygen_saturation", "2026-10-11T08:00:00Z", 98, WATCH)
+
+    _poll(ow)
+    _poll(ow, now=NOW + timedelta(hours=1))
+
+    readings = {obs.data_source.name: obs.omh_data["body"] for obs in _readings(OW_TYPE_TO_CODE["oxygen_saturation"])}
+    assert set(readings) == {"Google Health", "Apple Watch"}
+    assert readings["Google Health"]["oxygen_saturation"]["value"] == 96
+    assert readings["Google Health"]["effective_time_frame"] == {"date_time": "2026-10-11T00:00:00-04:00"}
 
 
 # Reading by arrival
@@ -292,10 +384,108 @@ def test_a_sample_older_than_the_newest_reading_is_kept_when_it_arrives(ow):
     assert values == [60, 70]
 
 
-def test_a_reading_is_stored_once_however_often_it_is_read(ow):
-    ow.sample("heart_rate", "2026-10-12T11:00:00Z", 60, WATCH, stored=NOW - timedelta(minutes=10))
+def test_a_run_that_ended_before_the_last_read_is_not_read_again(ow):
+    ow.sample("heart_rate", "2026-10-12T11:00:00Z", 60, WATCH, stored=NOW - timedelta(minutes=30))
     _poll(ow)
-    _poll(ow, now=NOW + timedelta(minutes=20))  # inside the overlap: the sample is read again
+    ow.asked.clear()
+    _poll(ow, now=NOW + timedelta(minutes=20))
+
+    assert not _asked_for_samples(ow, "heart_rate")
+    assert _readings("omh:heart-rate:2.0").count() == 1
+
+
+def test_an_export_is_read_once_it_has_gone_quiet(ow):
+    """A phone's first export is one sync run that reports in batch after batch. Reading its
+    whole span after every batch would read a patient's history over and over."""
+    ow.sample("heart_rate", "2026-10-12T11:00:00Z", 60, WATCH)
+    _poll(ow)
+
+    export = ow.sample("heart_rate", "2026-07-01T09:00:00Z", 70, PHONE)
+    export.update(scope="historical", started_at=(NOW - timedelta(days=3)).isoformat())
+    export.update(ended_at=(NOW + timedelta(minutes=115)).isoformat())
+    _poll(ow, now=NOW + timedelta(hours=2))
+    assert _readings("omh:heart-rate:2.0").count() == 1
+
+    _poll(ow, now=NOW + timedelta(hours=3))
+    values = sorted(obs.omh_data["body"]["heart_rate"]["value"] for obs in _readings("omh:heart-rate:2.0"))
+    assert values == [60, 70]
+
+    ow.asked.clear()
+    _poll(ow, now=NOW + timedelta(hours=4))
+    assert not _asked_for_samples(ow, "heart_rate")
+
+
+def test_a_poll_says_when_an_export_still_runs(ow, patient):
+    """`ow_listen` polls such a patient again, since no event says an export has gone quiet."""
+    ow.sample("heart_rate", "2026-10-12T11:00:00Z", 60, WATCH)
+    _poll(ow)
+    poller = Command(stdout=StringIO(), stderr=StringIO())
+
+    def waiting(now):
+        with (
+            patch("core.management.commands.ow_poll.requests.get", side_effect=ow.get),
+            patch("core.management.commands.ow_poll.timezone.now", return_value=now),
+        ):
+            poller.poll_patient(patient, poller.prepare({}))
+        return poller.waiting
+
+    assert not waiting(NOW + timedelta(hours=1))
+    export = ow.sample("heart_rate", "2026-07-01T09:00:00Z", 70, PHONE)
+    export.update(scope="historical", ended_at=None)
+    assert waiting(NOW + timedelta(hours=2))
+    export.update(ended_at=(NOW + timedelta(hours=2)).isoformat())
+    assert not waiting(NOW + timedelta(hours=3))
+
+
+def test_a_fetch_task_that_names_no_series_is_read_for_all_of_them(ow):
+    """A pull from a cloud account can report the time it wrote over but not which series."""
+    ow.sample("heart_rate", "2026-10-12T11:00:00Z", 60, WATCH)
+    _poll(ow)
+
+    pull = ow.sample("heart_rate", "2026-07-01T09:00:00Z", 70, PHONE, stored=NOW + timedelta(minutes=30))
+    pull["data_types"][0].update(data_type="heart-rate", kind="task")
+    _poll(ow, now=NOW + timedelta(hours=2))
+
+    values = sorted(obs.omh_data["body"]["heart_rate"]["value"] for obs in _readings("omh:heart-rate:2.0"))
+    assert values == [60, 70]
+
+
+def test_runs_ow_lists_too_many_of_are_found_by_the_time_they_wrote_over(ow):
+    """OW lists so many runs, newest first, and no more: the oldest of these three is missing
+    from the list. Asked for by the time they wrote over, each half holds few enough."""
+    ow.sample("heart_rate", "2026-10-12T11:00:00Z", 60, WATCH)
+    _poll(ow)
+
+    for minute, value in ((30, 70), (31, 71), (32, 72)):
+        ow.sample(
+            "heart_rate", f"2026-0{value - 65}-01T09:00:00Z", value, PHONE, stored=NOW + timedelta(minutes=minute)
+        )
+    with patch("core.management.commands.ow_poll.RUN_LIMIT", 2):
+        _poll(ow, now=NOW + timedelta(hours=2))
+
+    values = sorted(obs.omh_data["body"]["heart_rate"]["value"] for obs in _readings("omh:heart-rate:2.0"))
+    assert values == [60, 70, 71, 72]
+
+
+def test_a_day_too_many_runs_wrote_in_is_read_whole(ow):
+    ow.sample("heart_rate", "2026-10-12T11:00:00Z", 60, WATCH)
+    _poll(ow)
+
+    for minute, value in ((30, 70), (31, 71), (32, 72)):
+        ow.sample(
+            "heart_rate", f"2026-07-01T09:0{minute - 30}:00Z", value, PHONE, stored=NOW + timedelta(minutes=minute)
+        )
+    with patch("core.management.commands.ow_poll.RUN_LIMIT", 2):
+        _poll(ow, now=NOW + timedelta(hours=2))
+
+    values = sorted(obs.omh_data["body"]["heart_rate"]["value"] for obs in _readings("omh:heart-rate:2.0"))
+    assert values == [60, 70, 71, 72]
+
+
+def test_a_reading_is_stored_once_however_often_it_is_read(ow):
+    ow.sample("heart_rate", "2026-10-12T11:00:00Z", 60, WATCH, stored=NOW - timedelta(minutes=2))
+    _poll(ow)
+    _poll(ow, now=NOW + timedelta(minutes=20))  # its run ended just before the first poll: read again
 
     assert _readings("omh:heart-rate:2.0").count() == 1
 

@@ -11,6 +11,7 @@ from django.core.cache import cache
 from django.core.management import call_command
 
 from core.management.commands.ow_listen import Command
+from core.management.commands.ow_poll import RUN_QUIET
 from core.models import OW_USER_ID_SYSTEM, CodeableConcept, JheSetting, PatientIdentifier
 
 
@@ -44,7 +45,7 @@ class Clock:
 @pytest.fixture
 def listener():
     command = Command(stdout=StringIO(), stderr=StringIO())
-    with patch.object(Command, "poll") as poll:
+    with patch.object(Command, "poll", return_value=False) as poll:
         yield command, poll
 
 
@@ -73,6 +74,24 @@ def test_syncs_ending_before_the_poll_share_it(listener):
     command.step(FakePubSub(), due, 30, clock)
 
     poll.assert_called_once_with("ow-1")
+
+
+def test_a_patient_whose_export_still_runs_is_polled_again(listener):
+    """Nothing tells the listener that an export has gone quiet, so it comes back to look."""
+    command, poll = listener
+    clock, due = Clock(), {}
+    poll.return_value = True
+    command.step(FakePubSub(_event("ow-1")), due, 30, clock)
+    clock.now += 31
+    command.step(FakePubSub(), due, 30, clock)
+    assert poll.call_count == 1
+
+    poll.return_value = False
+    clock.now += RUN_QUIET.total_seconds() + 31
+    command.step(FakePubSub(), due, 30, clock)
+
+    assert poll.call_count == 2
+    assert due == {}
 
 
 @pytest.mark.parametrize(

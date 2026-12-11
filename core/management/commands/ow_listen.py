@@ -20,6 +20,7 @@ import redis
 from django.core.management.base import BaseCommand
 from django.db import close_old_connections
 
+from core.management.commands.ow_poll import RUN_QUIET
 from core.management.commands.ow_poll import Command as PollCommand
 from core.models import OW_USER_ID_SYSTEM, Patient
 from core.services.jhe_settings import get_setting
@@ -64,7 +65,8 @@ class Command(BaseCommand):
         """Take one event, if one comes within a second, then poll every patient who is due.
 
         ``due`` maps an OW user id to when to poll them. A sync that ends while its user
-        is already due joins that poll.
+        is already due joins that poll. A patient whose export was still storing is polled
+        again once it can have gone quiet, since no event says that it has.
         """
         ow_user_id = self._finished_user(pubsub.get_message(timeout=1.0))
         if ow_user_id:
@@ -72,7 +74,8 @@ class Command(BaseCommand):
         now = clock()
         for ow_user_id in [user for user, at in due.items() if at <= now]:
             del due[ow_user_id]
-            self.poll(ow_user_id)
+            if self.poll(ow_user_id):
+                due[ow_user_id] = clock() + RUN_QUIET.total_seconds() + delay
 
     @staticmethod
     def _finished_user(message):
@@ -88,21 +91,22 @@ class Command(BaseCommand):
         return event.get("user_id") or None
 
     def poll(self, ow_user_id):
-        """Poll the patient this OW user is linked to, if any."""
+        """Poll the patient this OW user is linked to, if any. True when they are to be polled again."""
         if not bool(get_setting("module.ow", False)):
-            return
+            return False
         patient = Patient.objects.filter(identifiers__system=OW_USER_ID_SYSTEM, identifiers__value=ow_user_id).first()
         # A patient with a second OW link is polled as their oldest one only (Patient.get_ow_user_id).
         if patient is None or patient.get_ow_user_id() != ow_user_id:
-            return
+            return False
 
         poller = PollCommand(stdout=self.stdout, stderr=self.stderr)
         run = poller.prepare({})
         if run is None:
-            return
+            return False
         try:
             created = poller.poll_patient(patient, run)
         except Exception:
             logger.exception("ow_listen: poll failed for patient=%s", patient.id)
-            return
+            return False
         logger.info("ow_listen: polled patient=%s after an OW sync, created=%d", patient.id, created)
+        return poller.waiting

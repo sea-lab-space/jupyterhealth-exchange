@@ -93,12 +93,33 @@ def _fake_omh_record(uuid_value="rec-1"):
     return record
 
 
-def _serve_heart_rate_only(mock_get):
-    """Serve the mocked OW page to the heart_rate request and an empty page to every other series."""
+def _answer(body):
+    response = MagicMock(status_code=200)
+    response.json.return_value = body
+    return response
+
+
+def _serve_heart_rate_only(mock_get, written=("2000-01-01T00:00:00+00:00", "2100-01-01T00:00:00+00:00")):
+    """Serve the mocked OW page to the request for heart_rate samples and an empty page to every
+    other series and to the request for its day rows.
+
+    A poll after the first reads what OW's sync runs wrote: one run, still going, wrote heart
+    rate over ``written``, by default all of time, so that poll reads the page again.
+    """
     page = mock_get.return_value
-    empty = MagicMock(status_code=200)
-    empty.json.return_value = {"data": [], "pagination": {"has_more": False}}
-    mock_get.side_effect = lambda url, **kwargs: page if kwargs["params"]["types"] == "heart_rate" else empty
+    run = {"run_key": "run-1", "scope": "live", "started_at": "2026-09-20T10:00:00+00:00", "ended_at": None}
+    data_types = [{"data_type": "heart_rate", "kind": "series", "covered_start": written[0], "covered_end": written[1]}]
+
+    def get(url, **kwargs):
+        if url.endswith("/sync/history"):
+            return _answer([run] if kwargs["params"]["scope"] == "live" else [])
+        if url.endswith("/sync/history/run-1"):
+            return _answer({**run, "data_types": data_types})
+        if kwargs["params"]["types"] == "heart_rate" and "resolution" not in kwargs["params"]:
+            return page
+        return _answer({"data": [], "pagination": {"has_more": False}})
+
+    mock_get.side_effect = get
 
 
 def _sleep_stage_summary_data_point(start, end):
@@ -272,6 +293,7 @@ def test_revised_record_updates_the_existing_observation(db, ow_user, patient_wi
         patch("core.management.commands.ow_poll.convert") as mock_convert,
     ):
         mock_get.return_value.status_code = 200
+        _serve_heart_rate_only(mock_get)
         mock_get.return_value.json.return_value = {"data": [sample]}
 
         mock_convert.return_value = first
@@ -411,27 +433,33 @@ def test_revision_never_overwrites_another_patients_row(db, ow_user, hr_concept)
     assert theirs.omh_data["body"]["heart_rate"]["value"] == 61
 
 
-def test_second_poll_asks_for_what_arrived_since_the_first(db, ow_user, patient_with_consent, hr_concept):
-    """Once a read completes, the next asks OW for what it stored since, recorded at any time."""
-    from core.management.commands.ow_poll import ARRIVAL_OVERLAP
+def test_second_poll_reads_what_sync_runs_wrote_since_the_first(db, ow_user, patient_with_consent, hr_concept):
+    """Once a read completes, the next asks OW which sync runs wrote since, and reads the time they wrote over."""
+    from datetime import datetime
+
+    from core.management.commands.ow_poll import POLL_OVERLAP, RUN_OVERLAP
 
     _set_jhe_setting("module.ow", True)
     _clear_sync_lock()
     first_read = timezone.now() - timedelta(hours=3)
+    written = ("2026-08-01T07:00:00+00:00", "2026-08-01T09:30:00+00:00")
 
     with patch("core.management.commands.ow_poll.requests.get") as mock_get:
         mock_get.return_value.status_code = 200
         mock_get.return_value.json.return_value = {"data": [], "pagination": {"has_more": False}}
+        _serve_heart_rate_only(mock_get, written)
         with patch("core.management.commands.ow_poll.timezone.now", return_value=first_read):
             call_command("ow_poll", stdout=StringIO())
-        assert "created_after" not in _heart_rate_params(mock_get)
+        assert not _sync_history_calls(mock_get)
 
         mock_get.reset_mock()
         call_command("ow_poll", stdout=StringIO())
 
+    asked = {c.kwargs["params"]["scope"]: c.kwargs["params"]["since"] for c in _sync_history_calls(mock_get)}
+    assert asked == {scope: (first_read - overlap).isoformat() for scope, overlap in RUN_OVERLAP.items()}
     params = _heart_rate_params(mock_get)
-    assert params["created_after"] == (first_read - ARRIVAL_OVERLAP).isoformat()
-    assert params["start_time"].startswith("2000-01-01")
+    assert params["start_time"] == (datetime.fromisoformat(written[0]) - POLL_OVERLAP).isoformat()
+    assert params["end_time"] == (datetime.fromisoformat(written[1]) + POLL_OVERLAP).isoformat()
 
 
 def test_an_incomplete_read_keeps_the_watermark(db, ow_user, patient_with_consent, hr_concept):
@@ -467,7 +495,7 @@ def test_days_flag_reads_by_recorded_time_whatever_the_watermark(db, ow_user, pa
         mock_get.reset_mock()
         call_command("ow_poll", "--days", "30", stdout=StringIO())
 
-    assert "created_after" not in _heart_rate_params(mock_get)
+    assert not _sync_history_calls(mock_get)
     age = timezone.now() - _requested_start(mock_get)
     assert 29 <= age.days <= 30
 
@@ -665,7 +693,7 @@ def test_normalized_mode_follows_pagination(db, ow_user, patient_with_consent, h
 
         call_command("ow_poll", stdout=StringIO())
 
-    heart_rate_calls = [c for c in mock_get.call_args_list if c.kwargs["params"]["types"] == "heart_rate"]
+    heart_rate_calls = [c for c in mock_get.call_args_list if _asks_for_heart_rate_samples(c)]
     assert len(heart_rate_calls) == 2, "second page was never requested"
     assert heart_rate_calls[1].kwargs["params"]["cursor"] == "cursor-2"
 
@@ -787,10 +815,19 @@ def test_convert_is_called_with_a_timezone(db, ow_user, patient_with_consent, hr
     assert mock_convert.call_args.kwargs["tz"] is UTC
 
 
+def _sync_history_calls(mock_get):
+    """The requests for OW's list of sync runs."""
+    return [c for c in mock_get.call_args_list if c.args[0].endswith("/sync/history")]
+
+
+def _asks_for_heart_rate_samples(call):
+    """Whether a request is for heart_rate samples, not for the series' day rows."""
+    return call.kwargs["params"].get("types") == "heart_rate" and "resolution" not in call.kwargs["params"]
+
+
 def _heart_rate_params(mock_get):
-    """The query of the last heart_rate request."""
-    heart_rate = [c for c in mock_get.call_args_list if c.kwargs["params"].get("types") == "heart_rate"]
-    return heart_rate[-1].kwargs["params"]
+    """The query of the last request for heart_rate samples."""
+    return [c for c in mock_get.call_args_list if _asks_for_heart_rate_samples(c)][-1].kwargs["params"]
 
 
 def _requested_start(mock_get):

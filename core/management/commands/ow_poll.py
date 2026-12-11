@@ -60,9 +60,14 @@ are both kept.
 
 ``TOTAL_TYPES`` are built here rather than converted, because each is a total over
 many OW records rather than one of them: ``steps`` is one ``omh:step-count:3.0``
-reading per source and local day, from the step samples, and ``sleep_duration`` one
-``ieee:total-sleep-time:1.0`` reading per source and night, from the sleep sessions.
-OW's own daily summaries keep a single source per day, so they are not read.
+reading per source and local day, from the day totals OW keeps per data source, and
+``sleep_duration`` one ``ieee:total-sleep-time:1.0`` reading per source and night,
+from the sleep sessions. OW's own daily summaries keep a single source per day, so
+they are not read.
+
+OW keeps a value a provider gives per day, such as Google Health's blood oxygen and
+respiratory rate, with its day totals and not among its samples. Each is a reading
+at the start of its day, as it was when OW kept them as samples (``_samples``).
 
 ``OW_TYPE_TO_SERIES`` exists because most keys of ``OW_TYPE_TO_CODE`` are omh-shim
 data types, not OW series names, and the two namespaces are not the same. They
@@ -75,10 +80,14 @@ timeseries dedupe key use the OW name; the ``convert()`` call keeps the omh-shim
 anything (#746), so it is not widened alongside the normalized types.
 
 Timeseries types outside ``LOOKBACK_TYPES``, steps included, are read by arrival:
-each poll asks OW for the samples it stored since the patient's last complete read
-(``OwPollWatermark``), however long ago they were taken, and a day that gained steps
-is totalled again from all of its samples. Resuming from the newest reading instead
-loses what a phone that syncs late delivers.
+each poll reads what OW's sync runs wrote since the patient's last complete read
+(``OwPollWatermark``), however long ago it was recorded. OW stores each sync run
+with the span of recorded time it wrote per data type (``_SyncRuns``), and the poll
+reads those spans. Resuming from the newest reading instead loses what a phone that
+syncs late delivers. OW stores a phone's and a cloud account's everyday runs only
+with ``PERSIST_LIVE_SYNC_RUNS=true``; without it only the first export of a phone
+or account is read this way. A first export is read once it has stored nothing for
+``RUN_QUIET``, so a patient's history follows their latest days by some minutes.
 
 ``ow.poll_window_days`` (default 1) sets how far back OW is asked for samples.
 It only bounds a patient's first poll: after it, a type read by arrival resumes
@@ -88,7 +97,8 @@ recorded, or pass ``--days`` for a one-off backfill, which reads its window
 whatever the watermark says.
 
 ``ow.sleep_lookback_days`` (default 7) sets how far back the ``LOOKBACK_TYPES``
-are refetched on every poll. See ``Fetcher.lookback``.
+are refetched on every poll. See ``Fetcher.lookback``. Day totals and day values
+are refetched ``DAY_LOOKBACK`` back.
 """
 
 import hashlib
@@ -125,12 +135,22 @@ from core.services.ow_ingest import list_new_objects, read_object
 logger = logging.getLogger(__name__)
 
 POLL_OVERLAP = timedelta(minutes=5)
-# How far back of the last complete read a read by arrival starts. OW stamps a sample when
-# its transaction starts, so a large upload committed after a read began can carry an
-# earlier time than the read; the overlap covers that, and the dedupe key makes it free.
-ARRIVAL_OVERLAP = timedelta(hours=1)
-# A read by arrival asks for samples recorded at any time.
-ARRIVAL_WINDOW_START = datetime(2000, 1, 1, tzinfo=UTC)
+# How long before the last complete read a sync run may have started and still have written
+# after it. A live run is one upload or one pull; a historical one, a phone's first export or
+# an account's backfill, can go on for days.
+RUN_OVERLAP = {"live": timedelta(hours=1), "historical": timedelta(days=7)}
+# How long a historical run must have stored nothing before it is read. It reports in batch
+# after batch, each widening the one span it keeps per data type, so it is read once it stops,
+# not once per batch.
+RUN_QUIET = timedelta(minutes=10)
+# The most runs OW lists at once, newest first and with no next page. A list this long may be
+# cut short, so the runs are asked for again by the time they wrote over (``_SyncRuns._covering``).
+RUN_LIMIT = 200
+# Every time a sample can have been recorded at.
+RECORDED = (datetime(2000, 1, 1, tzinfo=UTC), datetime(2100, 1, 1, tzinfo=UTC))
+# How far back OW's day rows are read on every poll. A value a provider gives per day, Garmin's
+# steps or Google Health's blood oxygen, is in no sync run's span, and a row a day costs little.
+DAY_LOOKBACK = timedelta(days=90)
 DEFAULT_POLL_WINDOW_DAYS = 1
 DEFAULT_SLEEP_LOOKBACK_DAYS = 7
 PAGE_LIMIT = 1000
@@ -171,10 +191,10 @@ OW_TYPE_TO_SHIM_TYPE = {
     "workout": "physical_activity",
 }
 TOTAL_TYPES = {"steps", "sleep_duration"}
-# How much earlier than the first local day or night it totals a total is fetched, so that
-# day or night is whole. A local day starts up to 14 hours before the UTC one, and a night's
-# sessions start up to a day before it ends.
-TOTAL_LEAD = {"steps": timedelta(days=2), "sleep_duration": timedelta(days=3)}
+# How much earlier than the first night it totals sleep is fetched, so that night is whole:
+# a night's sessions start up to a day before it ends, and a local day up to 14 hours before
+# the UTC one.
+SLEEP_LEAD = timedelta(days=3)
 LOOKBACK_TYPES = {
     "sleep_episode",
     "sleep_stage_summary",
@@ -193,11 +213,11 @@ _SYNC_LOCK_KEY = "ow.sync_in_progress"
 # interval (15 min) so a healthy long-running poll is never preempted.
 LOCK_STALE_AFTER = timedelta(minutes=30)
 
-Fetcher = namedtuple("Fetcher", "system records convert dedupe_key source lookback by_arrival", defaults=(None, False))
+Fetcher = namedtuple("Fetcher", "system records convert dedupe_key source lookback by_arrival", defaults=(None, None))
 """One source of samples.
 
 ``system`` is the ObservationIdentifier system its rows are filed under,
-``records`` a callable taking (start_time, end_time, created_after) and yielding
+``records`` a callable taking (start_time, end_time, spans) and yielding
 raw sample dicts, ``convert`` a callable turning one record into the OMH data point stored,
 ``dedupe_key`` a callable taking one record and returning the string that
 identifies it, or None when the record cannot be identified and must be skipped,
@@ -208,15 +228,16 @@ revises records after first publishing them. Oura can update a sleep record
 after it is first created, and the watermark would already have advanced past
 it, so it would never be fetched again and the upsert would never fire.
 Workouts use it too: they sync as late as sleep.
-A day's steps and a night's sleep do because each is rebuilt from its records,
-and grows as they arrive.
+A day's steps and a night's sleep do because each is a total that grows as its
+records arrive.
 Respiratory rate does because OW files it once per night at the start of sleep
 and rewrites that sample in place when Oura revises the night.
 A source that only ever appends leaves this None and resumes from the watermark.
 
-``by_arrival`` reads what OW stored since the last complete read (``OwPollWatermark``),
-whenever it was recorded, instead. A phone that syncs late delivers samples older
-than the newest one stored, which resuming from the newest one would never fetch.
+``by_arrival`` names the OW series to read by what OW's sync runs wrote since the last
+complete read (``OwPollWatermark``), whenever it was recorded: ``records`` is then given
+the spans of recorded time to read. A phone that syncs late delivers samples older than
+the newest one stored, which resuming from the newest one would never fetch.
 """
 
 Run = namedtuple("Run", "mode ow_api_url ow_api_key codes poll_window backfill")
@@ -305,6 +326,115 @@ def _patient_lock(patient):
             cursor.execute("SELECT pg_advisory_unlock(%s, %s)", [_PATIENT_LOCK_CLASS, patient.id])
 
 
+def _merged(spans):
+    """Spans of time in order, with those that touch or overlap joined."""
+    merged = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+class _SyncRuns:
+    """Where in recorded time OW wrote each series for one user, from its stored sync runs.
+
+    OW stores a sync run when it starts and again when it ends, and with it, per data type,
+    the oldest and newest instant the run wrote (``covered_start``, ``covered_end``). A run
+    that ended since the last complete read may hold samples that read missed, wherever in
+    time they were recorded. A run that recorded no span cannot be read this way.
+    """
+
+    def __init__(self, get, ow_user_id, oldest_read):
+        """``get(path, params)`` returns OW's parsed answer or raises IncompleteFetch;
+        ``oldest_read`` is the earliest of the patient's complete reads."""
+        self._get = get
+        self._ow_user_id = ow_user_id
+        self._oldest_read = oldest_read
+        self._listed = None
+        self._written = {}
+        # A historical run was still storing, so was left for a later poll.
+        self.waiting = False
+
+    def _list(self, scope, covered=None):
+        """The newest runs of one scope that may have written since ``oldest_read``, those covering a span if given."""
+        params = {"scope": scope, "since": (self._oldest_read - RUN_OVERLAP[scope]).isoformat(), "limit": RUN_LIMIT}
+        if covered:
+            # OW matches a span strictly inside the range, and one sample's span is an instant.
+            params["covered_from"] = (covered[0] - timedelta(seconds=1)).isoformat()
+            params["covered_to"] = (covered[1] + timedelta(seconds=1)).isoformat()
+        runs = self._get(f"users/{self._ow_user_id}/sync/history", params)
+        if not isinstance(runs, list):
+            raise IncompleteFetch("sync/history")
+        return runs
+
+    def _covering(self, scope, start, end):
+        """The runs that wrote between ``start`` and ``end``, and the spans too many wrote in to list them.
+
+        A list OW cut short is asked for again as two halves of the time it covers, down to a
+        day. A day more runs wrote in than OW lists is read whole instead.
+        """
+        runs = self._list(scope, (start, end))
+        if len(runs) < RUN_LIMIT:
+            return runs, []
+        if end - start <= timedelta(days=1):
+            return [], [(start, end)]
+        middle = start + (end - start) / 2
+        early, late = self._covering(scope, start, middle), self._covering(scope, middle, end)
+        return early[0] + late[0], early[1] + late[1]
+
+    def _runs(self):
+        """Every run that may have written since ``oldest_read``, and the spans to read whole."""
+        if self._listed is None:
+            listed, whole = {}, []
+            for scope in RUN_OVERLAP:
+                runs = self._list(scope)
+                if len(runs) >= RUN_LIMIT:
+                    runs, spans = self._covering(scope, *RECORDED)
+                    whole += spans
+                listed.update((run["run_key"], run) for run in runs)
+            self._listed = list(listed.values()), whole
+        return self._listed
+
+    def _spans(self, run_key):
+        """{series: [(start, end)]} one run wrote. A fetch task that does not say which series
+        it wrote is filed under None: any of them."""
+        if run_key not in self._written:
+            written = {}
+            for entry in self._get(f"sync/history/{run_key}", {}).get("data_types") or []:
+                series = {"series": entry.get("data_type"), "task": None}.get(entry.get("kind"), "")
+                if series != "" and entry.get("covered_start") and entry.get("covered_end"):
+                    written.setdefault(series, []).append(
+                        (datetime.fromisoformat(entry["covered_start"]), datetime.fromisoformat(entry["covered_end"]))
+                    )
+            self._written[run_key] = written
+        return self._written[run_key]
+
+    def spans(self, series, read_until, now):
+        """The spans of recorded time to read ``series`` over, for what the read at ``read_until`` missed.
+
+        A live run that ended more than ``POLL_OVERLAP`` before that read was read by it. A
+        historical run is read once it has stored nothing for ``RUN_QUIET``, and was read by
+        that read if it had by then.
+        """
+        runs, whole = self._runs()
+        spans = list(whole)
+        for run in runs:
+            ended_at = run.get("ended_at") and datetime.fromisoformat(run["ended_at"])
+            margin = POLL_OVERLAP
+            if run.get("scope") == "historical":
+                margin = RUN_QUIET
+                if not ended_at or ended_at >= now - RUN_QUIET:
+                    self.waiting = True
+                    continue
+            if ended_at and ended_at < read_until - margin:
+                continue
+            written = self._spans(run["run_key"])
+            spans += written.get(series, []) + written.get(None, [])
+        return _merged(spans)
+
+
 def _local_day(sample):
     """The calendar day a timeseries sample was taken on, in its own offset."""
     return datetime.fromisoformat(sample["timestamp"]).astimezone(_zone(sample.get("zone_offset")) or UTC).date()
@@ -324,6 +454,9 @@ def _write_sync_lock(value: str) -> None:
 
 class Command(BaseCommand):
     help = "Poll Open Wearables for new observations."
+
+    # The patient last polled has a historical sync run still storing: poll them again later.
+    waiting = False
 
     def add_arguments(self, parser):
         parser.add_argument(
@@ -468,6 +601,12 @@ class Command(BaseCommand):
         user = patient.jhe_user
         with _patient_lock(patient):
             ow_user_id = patient.get_ow_user_id()
+            oldest = OwPollWatermark.objects.filter(patient=patient).order_by("read_until").first()
+            syncs = oldest and _SyncRuns(
+                lambda path, params: self._get_json(user, run.ow_api_url, run.ow_api_key, path, params),
+                ow_user_id,
+                oldest.read_until,
+            )
 
             created = 0
             for ow_type, code in run.codes.items():
@@ -478,10 +617,30 @@ class Command(BaseCommand):
                         fetcher = self._raw_fetcher(user, ow_user_id, ow_type)
                     if fetcher is None:
                         continue
-                    created += self._poll_user(user, patient, ow_type, code, fetcher, run)
+                    created += self._poll_user(user, patient, ow_type, code, fetcher, run, syncs)
                 except Exception:
                     logger.exception("ow_poll failed for jhe_user_id=%s type=%s", user.id, ow_type)
+            self.waiting = bool(syncs and syncs.waiting)
             return created
+
+    @staticmethod
+    def _get_json(user, ow_api_url, ow_api_key, path, params):
+        """OW's parsed answer to one GET under ``/api/v1``. Raises IncompleteFetch when there is none."""
+        try:
+            resp = requests.get(
+                f"{ow_api_url}/api/v1/{path}",
+                params=params,
+                headers={"X-Open-Wearables-API-Key": ow_api_key},
+                timeout=30,
+            )
+        except requests.RequestException as e:
+            logger.error("OW request failed for user=%s path=%s: %s", user.id, path, e)
+            raise IncompleteFetch(path) from e
+
+        if resp.status_code != 200:
+            logger.error("OW error for user=%s path=%s: %s %s", user.id, path, resp.status_code, resp.text[:300])
+            raise IncompleteFetch(path)
+        return resp.json()
 
     def _fetch_page(self, user, ow_api_url, ow_api_key, ow_user_id, path, params):
         """Yield every OW record across pages.
@@ -500,28 +659,7 @@ class Command(BaseCommand):
             if cursor:
                 page_params["cursor"] = cursor
 
-            try:
-                resp = requests.get(
-                    f"{ow_api_url}/api/v1/users/{ow_user_id}/{path}",
-                    params=page_params,
-                    headers={"X-Open-Wearables-API-Key": ow_api_key},
-                    timeout=30,
-                )
-            except requests.RequestException as e:
-                logger.error("OW request failed for user=%s path=%s: %s", user.id, path, e)
-                raise IncompleteFetch(path) from e
-
-            if resp.status_code != 200:
-                logger.error(
-                    "OW error for user=%s path=%s: %s %s",
-                    user.id,
-                    path,
-                    resp.status_code,
-                    resp.text[:300],
-                )
-                raise IncompleteFetch(path)
-
-            data = resp.json()
+            data = self._get_json(user, ow_api_url, ow_api_key, f"users/{ow_user_id}/{path}", page_params)
             records = data.get("data", data) if isinstance(data, dict) else data
             if not isinstance(records, list):
                 logger.warning("OW returned non-list payload for user=%s path=%s", user.id, path)
@@ -588,18 +726,16 @@ class Command(BaseCommand):
         """Samples from whichever OW route serves this data type."""
         if ow_type in TOTAL_TYPES:
             return self._total_fetcher(user, ow_user_id, ow_api_url, ow_api_key, ow_type)
+        fetch = lambda path, params: self._fetch_page(user, ow_api_url, ow_api_key, ow_user_id, path, params)
         path = OW_TYPE_TO_ROUTE.get(ow_type, "timeseries")
+        series = OW_TYPE_TO_SERIES.get(ow_type, ow_type)
         if path == "timeseries":
-            series = OW_TYPE_TO_SERIES.get(ow_type, ow_type)
-            params = lambda start_time, end_time, created_after: self._timeseries_params(
-                series, start_time, end_time, created_after
-            )
+            records = lambda start_time, end_time, spans: self._samples(fetch, series, start_time, end_time, spans)
             dedupe_key = lambda record: self._timeseries_dedupe_key(ow_user_id, ow_type, record)
         else:
-            params = lambda start_time, end_time, created_after: {
-                "start_date": start_time.isoformat(),
-                "end_date": end_time.isoformat(),
-            }
+            records = lambda start_time, end_time, spans: fetch(
+                path, {"start_date": start_time.isoformat(), "end_date": end_time.isoformat()}
+            )
             if path.startswith("events/"):
                 dedupe_key = lambda record: self._event_dedupe_key(ow_user_id, ow_type, record)
             else:
@@ -609,35 +745,41 @@ class Command(BaseCommand):
         lookback = ow_type in LOOKBACK_TYPES
         return Fetcher(
             system=NORMALIZED_SYSTEM,
-            records=lambda start_time, end_time, created_after: self._fetch_page(
-                user, ow_api_url, ow_api_key, ow_user_id, path, params(start_time, end_time, created_after)
-            ),
+            records=records,
             convert=lambda record: convert(source="ow_normalized", data_type=shim_type, sample=record, tz=UTC),
             dedupe_key=dedupe_key,
             source=_label,
             lookback=self._sleep_lookback() if lookback else None,
-            by_arrival=path == "timeseries" and not lookback,
+            by_arrival=series if path == "timeseries" and not lookback else None,
         )
 
     @staticmethod
-    def _timeseries_params(series, start_time, end_time, created_after=None):
-        params = {"types": series, "start_time": start_time.isoformat(), "end_time": end_time.isoformat()}
-        if created_after is not None:
-            params["created_after"] = created_after.isoformat()
-        return params
+    def _timeseries_params(series, start_time, end_time, **more):
+        return {"types": series, "start_time": start_time.isoformat(), "end_time": end_time.isoformat(), **more}
+
+    def _samples(self, fetch, series, start_time, end_time, spans):
+        """A series' samples recorded from ``start_time`` to ``end_time``, or, given the spans
+        sync runs wrote, recorded in those. A span is read a little wide: OW's end is exclusive.
+
+        Then the values a provider gave per day, for every day from ``start_time``'s or
+        ``DAY_LOOKBACK`` ago, whichever is earlier. OW's own day rows are its samples again.
+        """
+        for start, end in [(start_time, end_time)] if spans is None else spans:
+            yield from fetch("timeseries", self._timeseries_params(series, start - POLL_OVERLAP, end + POLL_OVERLAP))
+        first = min(start_time, end_time - DAY_LOOKBACK) - timedelta(days=1)
+        days = self._timeseries_params(series, first, end_time + timedelta(days=1), resolution="1day")
+        yield from (row for row in fetch("timeseries", days) if row.get("computed_by") == "provider")
 
     def _total_fetcher(self, user, ow_user_id, ow_api_url, ow_api_key, ow_type):
         """Each source's daily steps or nightly sleep, totalled from the OW records they come from."""
         fetch = lambda path, params: self._fetch_page(user, ow_api_url, ow_api_key, ow_user_id, path, params)
         if ow_type == "steps":
-            steps = lambda start_time, end_time, created_after=None: fetch(
-                "timeseries", self._timeseries_params("steps", start_time, end_time, created_after)
+            days = lambda start_time, end_time: fetch(
+                "timeseries", self._timeseries_params("steps", start_time, end_time, resolution="1day")
             )
             return Fetcher(
                 system=NORMALIZED_SYSTEM,
-                records=lambda start_time, end_time, created_after: self._steps_to_total(
-                    steps, start_time, end_time, created_after
-                ),
+                records=lambda start_time, end_time, spans: self._steps_to_total(days, start_time, end_time, spans),
                 convert=lambda total: _data_point(
                     STEP_COUNT_CODE,
                     {
@@ -647,16 +789,16 @@ class Command(BaseCommand):
                 ),
                 dedupe_key=lambda total: f"{ow_user_id}:{ow_type}:{total['label']}:{total['day']}",
                 source=lambda total: total["label"],
-                by_arrival=True,
+                lookback=DAY_LOOKBACK,
+                by_arrival="steps",
             )
 
-        lead = TOTAL_LEAD[ow_type]
         return Fetcher(
             system=NORMALIZED_SYSTEM,
-            records=lambda start_time, end_time, created_after: self._nightly_sleep(
+            records=lambda start_time, end_time, spans: self._nightly_sleep(
                 fetch(
                     "events/sleep",
-                    {"start_date": (start_time - lead).isoformat(), "end_date": end_time.isoformat()},
+                    {"start_date": (start_time - SLEEP_LEAD).isoformat(), "end_date": end_time.isoformat()},
                 ),
                 start_time.astimezone(UTC).date(),
             ),
@@ -672,63 +814,38 @@ class Command(BaseCommand):
             lookback=self._sleep_lookback(),
         )
 
-    def _steps_to_total(self, steps, start_time, end_time, created_after):
-        """The local days whose steps to total, and their totals.
+    def _steps_to_total(self, days, start_time, end_time, spans):
+        """Each source's steps for every local day from ``start_time``'s on.
 
-        Read by arrival, those are the days of the samples OW stored since
-        ``created_after``, however long ago they were taken: each is totalled again
-        from all of its samples. With no watermark, every whole day from
-        ``start_time``'s date on.
+        Given the spans sync runs wrote steps over, the days reach back to the oldest of
+        them, however long ago that is: a day that gained steps is totalled again. A day is
+        asked for by its date, which is the local one, so a day either side is asked for too.
         """
-        lead = TOTAL_LEAD["steps"]
-        if created_after is None:
-            first_day = start_time.astimezone(UTC).date()
-            return self._daily_steps(steps(start_time - lead, end_time), lambda day: day >= first_day)
-
-        days = {_local_day(sample) for sample in steps(start_time, end_time, created_after) if sample.get("timestamp")}
-        if not days:
-            return []
-        low = datetime.combine(min(days), time.min, tzinfo=UTC) - lead
-        high = min(datetime.combine(max(days), time.min, tzinfo=UTC) + lead, end_time)
-        return self._daily_steps(steps(low, high), days.__contains__)
+        first = min([start_time, *(start for start, _end in spans or [])]) - timedelta(days=1)
+        return self._daily_steps(days(first, end_time + timedelta(days=1)))
 
     @staticmethod
-    def _daily_steps(samples, wanted):
-        """Each source's steps per local day, for the days ``wanted`` accepts.
+    def _daily_steps(rows):
+        """Each source's steps per local day.
 
-        A day's total is the OW data source's own daily total where it reports one
-        (``is_daily_total``, as Garmin does), else the sum of its samples. Two data
-        sources under one label, two channels of one device, take the larger total,
-        never the sum. A sample counts toward the day it was taken on in its own
-        offset. The caller fetches every wanted day whole (see ``TOTAL_LEAD``).
+        ``rows`` are OW's day totals, one per data source and local day: the source's own
+        daily total where it reports one, as Garmin does, else the sum of its samples. Two
+        data sources under one label, two channels of one device, take the larger total,
+        never the sum.
         """
-        per_writer = {}
-        for sample in samples:
-            timestamp, value = sample.get("timestamp"), sample.get("value")
+        days = {}
+        for row in rows:
+            timestamp, value = row.get("timestamp"), row.get("value")
             if not timestamp or value is None:
                 continue
-            day = _local_day(sample)
-            if not wanted(day):
+            day = _local_day(row)
+            label, steps = _label(row), round(value)
+            if (day, label) in days and days[day, label]["steps"] >= steps:
                 continue
-            entry = per_writer.setdefault(
-                (day, _writer(sample)), {"label": _label(sample), "daily": None, "summed": 0.0, "offset": ""}
-            )
-            if sample.get("is_daily_total"):
-                entry["daily"] = value if entry["daily"] is None else max(entry["daily"], value)
-            else:
-                entry["summed"] += value
-            entry["offset"] = max(entry["offset"], sample.get("zone_offset") or "")
-
-        days = {}
-        for (day, _writer_id), entry in per_writer.items():
-            steps = round(entry["daily"] if entry["daily"] is not None else entry["summed"])
-            key = (day, entry["label"])
-            if key in days and days[key]["steps"] >= steps:
-                continue
-            start = datetime.combine(day, time.min, tzinfo=_zone(entry["offset"]) or UTC)
-            days[key] = {
+            start = datetime.combine(day, time.min, tzinfo=_zone(row.get("zone_offset")) or UTC)
+            days[day, label] = {
                 "day": day.isoformat(),
-                "label": entry["label"],
+                "label": label,
                 "steps": steps,
                 "interval": {"start_date_time": _iso(start), "end_date_time": _iso(start + timedelta(days=1))},
             }
@@ -743,7 +860,7 @@ class Command(BaseCommand):
         span from the first bedtime to the last waking. Two data sources under one
         label take the larger total. A session of time in bed alone is no sleep. Only
         nights from ``first_night`` on are returned; the caller fetches their
-        sessions whole (see ``TOTAL_LEAD``).
+        sessions whole (see ``SLEEP_LEAD``).
         """
         per_writer = {}
         for session in sessions:
@@ -783,7 +900,7 @@ class Command(BaseCommand):
             return None
         return Fetcher(
             system=RAW_SYSTEM,
-            records=lambda start_time, end_time, created_after: self._fetch_raw_objects(user, ow_user_id, start_time),
+            records=lambda start_time, end_time, spans: self._fetch_raw_objects(user, ow_user_id, start_time),
             convert=lambda record: convert(source="oura_raw", data_type=ow_type, sample=record, tz=UTC),
             dedupe_key=lambda record: self._timeseries_dedupe_key(ow_user_id, ow_type, record),
             source=lambda record: "Oura",
@@ -807,23 +924,22 @@ class Command(BaseCommand):
                 continue
             yield from payload.get("data", [])
 
-    def _poll_user(self, user, patient, ow_type, code, fetcher, run):
+    def _poll_user(self, user, patient, ow_type, code, fetcher, run, syncs=None):
         """Ingest one data type for one patient from one source.
 
         Read by arrival, a first poll, or one given ``--days``, reads the poll window by
-        when samples were recorded; later ones read what OW stored since the last
-        complete read. Only a complete read moves the watermark.
+        when samples were recorded; later ones read the spans OW's sync runs wrote since
+        the last complete read (``syncs``). Only a complete read moves the watermark.
         """
         end_time = timezone.now()
-        created_after = None
-        if fetcher.by_arrival:
-            watermark = (
-                None if run.backfill else OwPollWatermark.objects.filter(patient=patient, ow_type=ow_type).first()
-            )
-            if watermark is None:
-                start_time = end_time - run.poll_window
-            else:
-                start_time, created_after = ARRIVAL_WINDOW_START, watermark.read_until - ARRIVAL_OVERLAP
+        spans = None
+        watermark = None
+        if fetcher.by_arrival and syncs is not None and not run.backfill:
+            watermark = OwPollWatermark.objects.filter(patient=patient, ow_type=ow_type).first()
+        if fetcher.by_arrival and watermark is None:
+            start_time = end_time - max(fetcher.lookback or timedelta(0), run.poll_window)
+        elif fetcher.by_arrival:
+            start_time = end_time - (fetcher.lookback or timedelta(0))
         elif fetcher.lookback is None:
             start_time = self._resume_start_time(patient, code, fetcher.system, end_time - run.poll_window)
         else:
@@ -831,7 +947,9 @@ class Command(BaseCommand):
 
         created = 0
         try:
-            for record in fetcher.records(start_time, end_time, created_after):
+            if watermark is not None:
+                spans = syncs.spans(fetcher.by_arrival, watermark.read_until, end_time)
+            for record in fetcher.records(start_time, end_time, spans):
                 try:
                     omh_record = fetcher.convert(record)
                 except Exception:
