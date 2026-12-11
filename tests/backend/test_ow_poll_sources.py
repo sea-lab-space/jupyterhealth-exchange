@@ -18,13 +18,17 @@ from .utils import add_patient_to_study, create_study
 
 NOW = datetime.fromisoformat("2026-10-12T12:00:00+00:00")
 
-# What OW 0.9 reports for one person's iPhone, Apple Watch and two apps writing through them.
+# What OW reports for one person's iPhone and Apple Watch, the watch under the name it had before,
+# an app writing from the watch, and a wearable's app, on a reading that names the wearable and on
+# one that does not. OW drops the iPhone or watch an app ran on.
 WATCH = {"provider": "apple", "source": "Jan’s Apple Watch", "device": "Watch6,17", "device_type": "watch"}
-WATCH_APP = {"provider": "apple", "source": "HRVEmotionPrototype", "device": "Watch6,17", "device_type": "watch"}
+RENAMED_WATCH = {"provider": "apple", "source": "Apple Watch", "device": "Watch6,17", "device_type": "watch"}
+WATCH_APP = {"provider": "apple", "source": "HRVEmotionPrototype", "device": None, "device_type": "unknown"}
 PHONE = {"provider": "apple", "source": "JAN", "device": "iPhone16,2", "device_type": "phone"}
+RELAYED = {"provider": "apple", "source": "Google Health", "device": "Fitbit Air", "device_type": "band"}
+RELAYED_BARE = {"provider": "apple", "source": "Google Health", "device": None, "device_type": "unknown"}
 # A Google Health account connected in the cloud.
 CLOUD = {"provider": "google_health", "source": "Fitbit Charge 6", "device": "Charge 6", "device_type": "band"}
-RELAYED = {"provider": "apple", "source": "Google Health", "device": "iPhone16,2", "device_type": "phone"}
 
 
 def _set_jhe_setting(key, value, value_type):
@@ -207,11 +211,19 @@ def test_each_reading_is_filed_under_its_source(ow):
     ow.sample("heart_rate", "2026-10-12T10:00:00Z", 60, WATCH)
     ow.sample("heart_rate", "2026-10-12T10:01:00Z", 70, PHONE)
     ow.sample("heart_rate", "2026-10-12T10:02:00Z", 80, RELAYED)
+    ow.sample("heart_rate", "2026-10-12T10:03:00Z", 81, RELAYED_BARE)
+    ow.sample("heart_rate", "2026-10-12T10:04:00Z", 82, WATCH_APP)
 
     _poll(ow)
 
     names = {obs.data_source.name for obs in _readings("omh:heart-rate:2.0")}
-    assert names == {"Apple Watch", "iPhone", "Google Health via Apple Health"}
+    assert names == {
+        "Apple Watch",
+        "iPhone",
+        "Fitbit Air via Apple Health",
+        "Google Health via Apple Health",
+        "HRVEmotionPrototype",
+    }
 
 
 def test_a_source_is_one_data_source_however_many_readings(ow):
@@ -301,9 +313,9 @@ def test_a_sources_own_daily_total_is_its_days_steps(ow):
 
 
 def test_two_data_sources_under_one_label_take_the_larger_total(ow):
-    """Two channels of one device count the same steps, so they are never added."""
+    """Two data sources of one device count the same steps, so they are never added."""
     ow.sample("steps", "2026-10-11T14:00:00Z", 500, WATCH)
-    ow.sample("steps", "2026-10-11T14:00:00Z", 700, WATCH_APP)
+    ow.sample("steps", "2026-10-11T14:00:00Z", 700, RENAMED_WATCH)
 
     _poll(ow)
 
@@ -503,7 +515,7 @@ def test_sleep_is_totalled_per_source_and_night(ow):
 
     assert _totals(TOTAL_SLEEP_TIME_CODE) == {
         ("Apple Watch", "2026-10-10"): 6.5 * 3600,
-        ("Google Health via Apple Health", "2026-10-10"): 7 * 3600,
+        ("Fitbit Air via Apple Health", "2026-10-10"): 7 * 3600,
     }
     night = _readings(TOTAL_SLEEP_TIME_CODE).get(data_source__name="Apple Watch")
     assert night.omh_data["body"]["effective_time_frame"] == {
@@ -521,7 +533,7 @@ def test_a_night_is_the_local_day_its_sleep_ends(ow):
 
 def test_two_data_sources_under_one_label_take_the_longer_night(ow):
     ow.session("2026-10-10T03:00:00Z", "2026-10-10T10:00:00Z", 6, WATCH)
-    ow.session("2026-10-10T03:00:00Z", "2026-10-10T10:00:00Z", 5, WATCH_APP)
+    ow.session("2026-10-10T03:00:00Z", "2026-10-10T10:00:00Z", 5, RENAMED_WATCH)
 
     _poll(ow)
 

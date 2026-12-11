@@ -6,7 +6,8 @@ reports a source name and an HKDevice description. ``source_label`` turns any of
 ("Apple Watch", "Garmin", "Google Health"). The same device on the same path shares a label,
 two devices never share one, and data an app relays through a phone platform names that path
 ("Garmin via Apple Health"), so it is never mistaken for, or added to, the same vendor's cloud
-connection.
+connection. An app that says which device it read from is named after that device instead
+("Fitbit Air via Apple Health"), so two wearables behind one app stay apart.
 
 Labels are shared across people, so a label must never carry a person's name. HealthKit names
 a person's own devices after them ("Jan's Apple Watch", or just "JAN" for an iPhone); those
@@ -86,8 +87,13 @@ APPLE_NAME_WORDS = (
     ("airpods", "AirPods"),
 )
 OW_DEVICE_TYPES = {"watch": "Apple Watch", "phone": "iPhone"}
+# Apple's own hardware as a model: an id ("Watch6,17", "iPhone16,2") or an HKDevice's ("Watch").
+# Any other model on a reading from Apple Health is the device its app says it read from.
+APPLE_HARDWARE = re.compile(r"(iphone|ipad|ipod|airpods).*|watch(\d+,\d+)?")
 
 MAX_LABEL_LENGTH = 60
+# A device's share of a label, leaving room for " via Apple Health".
+MAX_DEVICE_LENGTH = 40
 # Apple's own writer for a sensor paired to the phone, not an app relaying a vendor's data.
 BLUETOOTH_DEVICE = "Bluetooth device"
 
@@ -124,11 +130,28 @@ def _via(vendor, provider):
     return vendor
 
 
+def _relayed_device(provider, device_model, manufacturer):
+    """The device an app writing into Apple Health says it read from, when it names one.
+
+    Open Wearables drops the iPhone or watch the app ran on, and an Apple Health export never
+    had it, so a model that is not Apple's own hardware is the wearable itself.
+    """
+    if provider != "apple" or not device_model or _normalise(manufacturer).startswith("apple"):
+        return None
+    if APPLE_HARDWARE.fullmatch(_normalise(device_model)):
+        return None
+    return _without_owner(device_model)[:MAX_DEVICE_LENGTH]
+
+
 def source_label(*, provider=None, source_name=None, device_model=None, device_type=None, manufacturer=None):
     """The shared name for where a reading came from. Never empty."""
     provider = _normalise(provider)
     if provider in PROVIDER_LABELS:
         return PROVIDER_LABELS[provider]
+
+    device = _relayed_device(provider, device_model, manufacturer)
+    if device:
+        return _via(device, provider)
 
     known = KNOWN_SOURCES.get(_normalise(source_name))
     if known:

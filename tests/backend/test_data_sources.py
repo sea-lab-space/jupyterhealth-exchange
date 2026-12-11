@@ -35,6 +35,7 @@ from core.services.data_sources import source_label
             {"provider": "apple", "source_name": "Connect", "device_model": "iPhone16,2"},
             "Garmin via Apple Health",
         ),
+        # an app that names the device it read from is named after that device
         (
             {
                 "provider": "apple",
@@ -42,8 +43,20 @@ from core.services.data_sources import source_label
                 "device_model": "Forerunner 965",
                 "manufacturer": "Garmin",
             },
-            "Garmin via Apple Health",
+            "Forerunner 965 via Apple Health",
         ),
+        (
+            {"provider": "apple", "source_name": "Google Health", "device_model": "Fitbit Air", "device_type": "band"},
+            "Fitbit Air via Apple Health",
+        ),
+        ({"provider": "apple", "source_name": "Google Health"}, "Google Health via Apple Health"),
+        (
+            {"provider": "apple", "source_name": "Withings", "device_model": "Withings Scale"},
+            "Withings Scale via Apple Health",
+        ),
+        ({"provider": "apple", "source_name": "Bluetooth Device", "device_model": "H10"}, "H10 via Apple Health"),
+        # Open Wearables drops the watch a third-party app ran on, so the app names itself
+        ({"provider": "apple", "source_name": "HRVEmotionPrototype"}, "HRVEmotionPrototype"),
         (
             {"provider": "apple", "source_name": "Health Mate", "manufacturer": "Withings"},
             "Withings via Apple Health",
@@ -93,7 +106,11 @@ from core.services.data_sources import source_label
             "Garmin",
         ),
         ({"manufacturer": "Withings", "source_name": "Health Mate"}, "Withings"),
-        # the maker decides when the writing app is not one we know, even inside Apple Health
+        # the maker decides when the writing app is not one we know and names no device
+        (
+            {"provider": "apple", "manufacturer": "Garmin", "source_name": "Connect IQ"},
+            "Garmin via Apple Health",
+        ),
         (
             {
                 "provider": "apple",
@@ -101,7 +118,7 @@ from core.services.data_sources import source_label
                 "source_name": "Connect IQ",
                 "device_model": "fenix 7",
             },
-            "Garmin via Apple Health",
+            "fenix 7 via Apple Health",
         ),
         ({"source_name": "MyFitnessPal"}, "MyFitnessPal"),
         # never mistake another maker's watch for an Apple Watch
@@ -109,8 +126,21 @@ from core.services.data_sources import source_label
             {"provider": "samsung", "source_name": "Galaxy Watch7", "device_model": "SM-R960"},
             "Galaxy Watch7",
         ),
+        (
+            {"provider": "apple", "source_name": "HUAWEI Health", "device_model": "WATCH GT 4"},
+            "WATCH GT 4 via Apple Health",
+        ),
+        # an app that names the iPhone it runs on as its device is not a wearable
+        (
+            {"provider": "apple", "source_name": "Cronometer", "device_model": "iPhone", "manufacturer": "Apple"},
+            "iPhone",
+        ),
         # a person's name never becomes a label
         ({"source_name": "Jan\u2019s Scale"}, "Scale"),
+        (
+            {"provider": "apple", "source_name": "Health Mate", "device_model": "Jan\u2019s Body Comp"},
+            "Body Comp via Apple Health",
+        ),
         ({"provider": "apple"}, "Apple Health"),
         ({}, "Unknown source"),
     ],
